@@ -28,6 +28,7 @@ impl ArtifactState {
 }
 
 const DEFAULT_UPDATES_ROOT: &str = "/var/lib/vapor-server/updates";
+const PUBLIC_RELEASE_ORIGIN: &str = "https://vapor.ghf-studios.site";
 
 pub async fn app_router_from_env() -> Result<Router, Box<dyn std::error::Error>> {
     let routers = routers_from_env().await?;
@@ -76,6 +77,30 @@ fn api_router(state: ArtifactState) -> Router {
         .route(
             "/api/updates/v1/vapor/releases/{version}/{platform}/vapor.tar.gz",
             get(immutable_artifact),
+        )
+        .route(
+            "/api/updates/v1/vapor/releases/{version}/{platform}/git.tar.gz",
+            get(immutable_git_artifact),
+        )
+        .route(
+            "/api/updates/v1/vapor/releases/{version}/{platform}/git-source.tar.gz",
+            get(immutable_git_source),
+        )
+        .route(
+            "/api/updates/v1/vapor/releases/{version}/{platform}/git-notices.tar.gz",
+            get(immutable_git_notices),
+        )
+        .route(
+            "/api/updates/v1/vapor/releases/{version}/{platform}/openssh.tar.gz",
+            get(immutable_openssh_artifact),
+        )
+        .route(
+            "/api/updates/v1/vapor/releases/{version}/{platform}/openssh-source.tar.gz",
+            get(immutable_openssh_source),
+        )
+        .route(
+            "/api/updates/v1/vapor/releases/{version}/{platform}/openssh-notices.tar.gz",
+            get(immutable_openssh_notices),
         )
         .route(
             "/api/updates/v1/vapor/releases/{version}/windows-x86_64/vapor-setup.exe",
@@ -217,7 +242,8 @@ async fn complete_stable_release(state: &ArtifactState, version: &str, platform:
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) else {
         return false;
     };
-    if manifest.get("schema").and_then(serde_json::Value::as_u64) != Some(1)
+    let schema = manifest.get("schema").and_then(serde_json::Value::as_u64);
+    if !matches!(schema, Some(1 | 2 | 3))
         || manifest.get("version").and_then(serde_json::Value::as_str) != Some(version)
         || manifest.get("channel").and_then(serde_json::Value::as_str) != Some("stable")
         || manifest.get("platform").and_then(serde_json::Value::as_str) != Some(platform)
@@ -226,7 +252,9 @@ async fn complete_stable_release(state: &ArtifactState, version: &str, platform:
     }
     let artifact = manifest.get("artifact");
     let setup = manifest.get("setup");
-    let expected_base = format!("/api/updates/v1/vapor/releases/{version}/{platform}");
+    let expected_base = format!(
+        "{PUBLIC_RELEASE_ORIGIN}/api/updates/v1/vapor/releases/{version}/{platform}"
+    );
     let artifact_valid = artifact.is_some_and(|artifact| {
         artifact.get("url").and_then(serde_json::Value::as_str)
             == Some(format!("{expected_base}/vapor.tar.gz").as_str())
@@ -243,11 +271,192 @@ async fn complete_stable_release(state: &ArtifactState, version: &str, platform:
             && setup.get("sha256").and_then(serde_json::Value::as_str)
                 .is_some_and(valid_sha256)
     });
-    artifact_valid && setup_valid
+    if !artifact_valid || !setup_valid {
+        return false;
+    }
+    match schema {
+        Some(1) => manifest.get("managed_git").is_none(),
+        Some(2) => {
+            managed_git_valid(state, &release_root, version, platform, &manifest).await
+        }
+        Some(3) => {
+            (manifest.get("managed_git").is_none()
+                || managed_git_valid(state, &release_root, version, platform, &manifest).await)
+                && manifest
+                    .get("managed_openssh")
+                    .is_some_and(|openssh| openssh_version_valid(openssh, platform))
+                && managed_openssh_assets_valid(
+                    state,
+                    &release_root,
+                    version,
+                    platform,
+                    manifest.get("managed_openssh").unwrap(),
+                )
+                .await
+        }
+        _ => false,
+    }
+}
+
+async fn managed_git_valid(
+    state: &ArtifactState,
+    release_root: &FsPath,
+    version: &str,
+    platform: &str,
+    manifest: &serde_json::Value,
+) -> bool {
+    let Some(git) = manifest.get("managed_git") else {
+        return false;
+    };
+    if git.get("platform").and_then(serde_json::Value::as_str) != Some(platform)
+        || git
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Version::parse(value).ok())
+            .is_none_or(|version| !version.pre.is_empty() || !version.build.is_empty())
+    {
+        return false;
+    }
+    managed_git_asset_valid(
+        state,
+        release_root,
+        version,
+        platform,
+        git,
+        "artifact",
+        "git.tar.gz",
+        2 * 1024 * 1024 * 1024,
+    )
+    .await
+        && managed_git_asset_valid(
+            state,
+            release_root,
+            version,
+            platform,
+            git,
+            "source",
+            "git-source.tar.gz",
+            8 * 1024 * 1024 * 1024,
+        )
+        .await
+        && managed_git_asset_valid(
+            state,
+            release_root,
+            version,
+            platform,
+            git,
+            "notices",
+            "git-notices.tar.gz",
+            64 * 1024 * 1024,
+        )
+        .await
+}
+
+fn openssh_version_valid(record: &serde_json::Value, platform: &str) -> bool {
+    record.get("platform").and_then(serde_json::Value::as_str) == Some(platform)
+        && record
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| {
+                !value.is_empty()
+                    && value.len() <= 100
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'.' | b'_' | b'+' | b'-')
+                    })
+            })
+}
+
+async fn managed_openssh_assets_valid(
+    state: &ArtifactState,
+    release_root: &FsPath,
+    version: &str,
+    platform: &str,
+    openssh: &serde_json::Value,
+) -> bool {
+    if !openssh_version_valid(openssh, platform) {
+        return false;
+    }
+    managed_git_asset_valid(
+        state,
+        release_root,
+        version,
+        platform,
+        openssh,
+        "artifact",
+        "openssh.tar.gz",
+        512 * 1024 * 1024,
+    )
+    .await
+        && managed_git_asset_valid(
+            state,
+            release_root,
+            version,
+            platform,
+            openssh,
+            "source",
+            "openssh-source.tar.gz",
+            128 * 1024 * 1024,
+        )
+        .await
+        && managed_git_asset_valid(
+            state,
+            release_root,
+            version,
+            platform,
+            openssh,
+            "notices",
+            "openssh-notices.tar.gz",
+            8 * 1024 * 1024,
+        )
+        .await
+}
+
+async fn managed_git_asset_valid(
+    state: &ArtifactState,
+    release_root: &FsPath,
+    version: &str,
+    platform: &str,
+    managed_git: &serde_json::Value,
+    field: &str,
+    file_name: &str,
+    maximum_size: u64,
+) -> bool {
+    let expected_url = format!(
+        "{PUBLIC_RELEASE_ORIGIN}/api/updates/v1/vapor/releases/{version}/{platform}/{file_name}"
+    );
+    let Some(record) = managed_git.get(field) else {
+        return false;
+    };
+    if record.get("url").and_then(serde_json::Value::as_str) != Some(expected_url.as_str())
+        || !record
+            .get("sha256")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(valid_lowercase_sha256)
+    {
+        return false;
+    }
+    let path = release_root.join(file_name);
+    let Ok(path) = existing_file_under_root(&state.root, &path).await else {
+        return false;
+    };
+    let Ok(metadata) = fs::metadata(path).await else {
+        return false;
+    };
+    metadata.len() > 0
+        && metadata.len() <= maximum_size
+        && record.get("size").and_then(serde_json::Value::as_u64) == Some(metadata.len())
 }
 
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn stable_version_key(version: &str) -> Option<(Version, bool, Option<Version>)> {
@@ -327,6 +536,156 @@ async fn immutable_artifact(
         .header(CONTENT_TYPE, "application/gzip")
         .header(CONTENT_LENGTH, metadata.len().to_string())
         .header(CONTENT_DISPOSITION, "attachment; filename=\"vapor.tar.gz\"")
+        .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn immutable_git_artifact(
+    State(state): State<ArtifactState>,
+    Path((version, platform)): Path<(String, String)>,
+) -> Response {
+    immutable_managed_git_file(&state, &version, &platform, "git.tar.gz", 2 * 1024 * 1024 * 1024).await
+}
+
+async fn immutable_git_source(
+    State(state): State<ArtifactState>,
+    Path((version, platform)): Path<(String, String)>,
+) -> Response {
+    immutable_managed_git_file(&state, &version, &platform, "git-source.tar.gz", 8 * 1024 * 1024 * 1024).await
+}
+
+async fn immutable_git_notices(
+    State(state): State<ArtifactState>,
+    Path((version, platform)): Path<(String, String)>,
+) -> Response {
+    immutable_managed_git_file(
+        &state,
+        &version,
+        &platform,
+        "git-notices.tar.gz",
+        64 * 1024 * 1024,
+    )
+    .await
+}
+
+async fn immutable_openssh_artifact(
+    State(state): State<ArtifactState>,
+    Path((version, platform)): Path<(String, String)>,
+) -> Response {
+    immutable_managed_openssh_file(&state, &version, &platform, "openssh.tar.gz", 512 * 1024 * 1024).await
+}
+
+async fn immutable_openssh_source(
+    State(state): State<ArtifactState>,
+    Path((version, platform)): Path<(String, String)>,
+) -> Response {
+    immutable_managed_openssh_file(
+        &state,
+        &version,
+        &platform,
+        "openssh-source.tar.gz",
+        128 * 1024 * 1024,
+    )
+    .await
+}
+
+async fn immutable_openssh_notices(
+    State(state): State<ArtifactState>,
+    Path((version, platform)): Path<(String, String)>,
+) -> Response {
+    immutable_managed_openssh_file(
+        &state,
+        &version,
+        &platform,
+        "openssh-notices.tar.gz",
+        8 * 1024 * 1024,
+    )
+    .await
+}
+
+async fn immutable_managed_openssh_file(
+    state: &ArtifactState,
+    version: &str,
+    platform: &str,
+    file_name: &str,
+    maximum_size: u64,
+) -> Response {
+    if !valid_segment(version)
+        || !matches!(platform, "windows-x86_64" | "linux-x86_64")
+        || !complete_stable_release(state, version, platform).await
+    {
+        return not_found();
+    }
+    let path = state
+        .root
+        .join("releases")
+        .join(version)
+        .join(platform)
+        .join(file_name);
+    let Ok(path) = existing_file_under_root(&state.root, &path).await else {
+        return not_found();
+    };
+    let Ok(file) = fs::File::open(path).await else {
+        return not_found();
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return not_found();
+    };
+    if metadata.len() == 0 || metadata.len() > maximum_size {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid managed OpenSSH asset\n").into_response();
+    }
+    let stream = ReaderStream::new(BufReader::new(file));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/gzip")
+        .header(CONTENT_LENGTH, metadata.len().to_string())
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_name}\""),
+        )
+        .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn immutable_managed_git_file(
+    state: &ArtifactState,
+    version: &str,
+    platform: &str,
+    file_name: &str,
+    maximum_size: u64,
+) -> Response {
+    if !valid_segment(version) || !matches!(platform, "windows-x86_64" | "linux-x86_64") {
+        return not_found();
+    }
+    let path = state
+        .root
+        .join("releases")
+        .join(version)
+        .join(platform)
+        .join(file_name);
+    let Ok(path) = existing_file_under_root(&state.root, &path).await else {
+        return not_found();
+    };
+    let Ok(file) = fs::File::open(path).await else {
+        return not_found();
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return not_found();
+    };
+    if metadata.len() == 0 || metadata.len() > maximum_size {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid managed Git asset\n").into_response();
+    }
+    let stream = ReaderStream::new(BufReader::new(file));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/gzip")
+        .header(CONTENT_LENGTH, metadata.len().to_string())
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_name}\""),
+        )
         .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -478,6 +837,10 @@ async fn latest_version(state: &ArtifactState, channel: &str, platform: &str) ->
         }
     }
 
+    if channel == "stable" && !complete_stable_release(state, version, platform).await {
+        return None;
+    }
+
     Some(version.to_string())
 }
 
@@ -500,6 +863,100 @@ fn valid_segment(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{managed_openssh_assets_valid, stable_version_key, ArtifactState};
+    use serde_json::json;
+    use std::{fs, path::PathBuf};
+
+    #[tokio::test]
+    async fn managed_openssh_assets_require_canonical_records_and_matching_files() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-artifact-openssh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let release_root = root.join("releases/0.5.0-pre-alpha-0.1.2/linux-x86_64");
+        fs::create_dir_all(&release_root).unwrap();
+        let files = [
+            ("openssh.tar.gz", b"client archive".as_slice()),
+            ("openssh-source.tar.gz", b"source archive".as_slice()),
+            ("openssh-notices.tar.gz", b"license notices".as_slice()),
+        ];
+        for (name, bytes) in files {
+            fs::write(release_root.join(name), bytes).unwrap();
+        }
+        let asset = |name: &str, bytes: &[u8]| {
+            json!({
+                "url": format!("https://vapor.ghf-studios.site/api/updates/v1/vapor/releases/0.5.0-pre-alpha-0.1.2/linux-x86_64/{name}"),
+                "size": bytes.len(),
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            })
+        };
+        let record = json!({
+            "version": "10.6p2",
+            "platform": "linux-x86_64",
+            "artifact": asset("openssh.tar.gz", b"client archive"),
+            "source": asset("openssh-source.tar.gz", b"source archive"),
+            "notices": asset("openssh-notices.tar.gz", b"license notices"),
+        });
+        let state = ArtifactState::new(root.clone()).await.unwrap();
+        assert!(managed_openssh_assets_valid(
+            &state,
+            &release_root,
+            "0.5.0-pre-alpha-0.1.2",
+            "linux-x86_64",
+            &record,
+        )
+        .await);
+
+        let mut bad_url = record.clone();
+        bad_url["artifact"]["url"] = json!("https://example.invalid/openssh.tar.gz");
+        assert!(!managed_openssh_assets_valid(
+            &state,
+            &release_root,
+            "0.5.0-pre-alpha-0.1.2",
+            "linux-x86_64",
+            &bad_url,
+        )
+        .await);
+        fs::remove_file(release_root.join("openssh-source.tar.gz")).unwrap();
+        assert!(!managed_openssh_assets_valid(
+            &state,
+            &release_root,
+            "0.5.0-pre-alpha-0.1.2",
+            "linux-x86_64",
+            &record,
+        )
+        .await);
+        fs::remove_dir_all(PathBuf::from(root)).unwrap();
+    }
+
+    #[test]
+    fn stable_history_accepts_the_pinned_pre_alpha_track() {
+        assert!(stable_version_key("0.5.0-pre-alpha-0.1.0").is_some());
+        assert!(stable_version_key("0.5.0-pre-alpha-1.2.1").is_some());
+        assert!(stable_version_key("0.5.0").is_some());
+    }
+
+    #[test]
+    fn stable_history_orders_inner_semver_numerically() {
+        assert!(stable_version_key("0.5.0-pre-alpha-0.1.10") > stable_version_key("0.5.0-pre-alpha-0.1.9"));
+        assert!(stable_version_key("0.5.0-pre-alpha-0.2.0") > stable_version_key("0.5.0-pre-alpha-0.1.99"));
+        assert!(stable_version_key("0.5.0") > stable_version_key("0.5.0-pre-alpha-99.99.99"));
+    }
+
+    #[test]
+    fn stable_history_rejects_unpinned_prerelease_tracks() {
+        assert!(stable_version_key("0.6.0-0.1.0").is_none());
+        assert!(stable_version_key("0.5.0-alpha.1").is_none());
+        assert!(stable_version_key("0.5.0-0.1.0").is_none());
+    }
 }
 
 fn not_found() -> Response {
