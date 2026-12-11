@@ -161,7 +161,7 @@ async fn version_history(
         if stable_version_key(&version).is_none() {
             continue;
         }
-        if complete_stable_release(&state, &version, &platform).await {
+        if complete_stable_pair(&state, &version).await {
             versions.push(version);
         }
     }
@@ -240,23 +240,25 @@ async fn complete_stable_release(state: &ArtifactState, version: &str, platform:
     }
     let artifact = manifest.get("artifact");
     let setup = manifest.get("setup");
-    let expected_base = format!(
-        "{PUBLIC_RELEASE_ORIGIN}/api/updates/v1/vapor/releases/{version}/{platform}"
-    );
+    let expected_base =
+        format!("{PUBLIC_RELEASE_ORIGIN}/api/updates/v1/vapor/releases/{version}/{platform}");
     let artifact_valid = artifact.is_some_and(|artifact| {
         artifact.get("url").and_then(serde_json::Value::as_str)
             == Some(format!("{expected_base}/vapor.tar.gz").as_str())
             && artifact.get("size").and_then(serde_json::Value::as_u64)
                 == Some(archive_metadata.len())
-            && artifact.get("sha256").and_then(serde_json::Value::as_str)
+            && artifact
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
                 .is_some_and(valid_sha256)
     });
     let setup_valid = setup.is_some_and(|setup| {
         setup.get("url").and_then(serde_json::Value::as_str)
             == Some(format!("{expected_base}/{setup_name}").as_str())
-            && setup.get("size").and_then(serde_json::Value::as_u64)
-                == Some(setup_metadata.len())
-            && setup.get("sha256").and_then(serde_json::Value::as_str)
+            && setup.get("size").and_then(serde_json::Value::as_u64) == Some(setup_metadata.len())
+            && setup
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
                 .is_some_and(valid_sha256)
     });
     if !artifact_valid || !setup_valid {
@@ -281,6 +283,15 @@ async fn complete_stable_release(state: &ArtifactState, version: &str, platform:
     }
 }
 
+async fn complete_stable_pair(state: &ArtifactState, version: &str) -> bool {
+    for platform in ["linux-x86_64", "windows-x86_64"] {
+        if !complete_stable_release(state, version, platform).await {
+            return false;
+        }
+    }
+    true
+}
+
 fn openssh_version_valid(record: &serde_json::Value, platform: &str) -> bool {
     record.get("platform").and_then(serde_json::Value::as_str) == Some(platform)
         && record
@@ -290,8 +301,7 @@ fn openssh_version_valid(record: &serde_json::Value, platform: &str) -> bool {
                 !value.is_empty()
                     && value.len() <= 100
                     && value.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric()
-                            || matches!(byte, b'.' | b'_' | b'+' | b'-')
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
                     })
             })
 }
@@ -406,7 +416,6 @@ fn stable_version_key(version: &str) -> Option<(Version, bool, Option<Version>)>
     Some((stable, true, None))
 }
 
-
 async fn immutable_manifest(
     State(state): State<ArtifactState>,
     Path((version, platform)): Path<(String, String)>,
@@ -441,7 +450,10 @@ async fn immutable_artifact(
     State(state): State<ArtifactState>,
     Path((version, platform)): Path<(String, String)>,
 ) -> Response {
-    if !valid_segment(&version) || !valid_segment(&platform) {
+    if !valid_segment(&version)
+        || !matches!(platform.as_str(), "linux-x86_64" | "windows-x86_64")
+        || !complete_stable_pair(&state, &version).await
+    {
         return not_found();
     }
     let path = state
@@ -474,7 +486,14 @@ async fn immutable_openssh_artifact(
     State(state): State<ArtifactState>,
     Path((version, platform)): Path<(String, String)>,
 ) -> Response {
-    immutable_managed_openssh_file(&state, &version, &platform, "openssh.tar.gz", 512 * 1024 * 1024).await
+    immutable_managed_openssh_file(
+        &state,
+        &version,
+        &platform,
+        "openssh.tar.gz",
+        512 * 1024 * 1024,
+    )
+    .await
 }
 
 async fn immutable_openssh_source(
@@ -514,7 +533,7 @@ async fn immutable_managed_openssh_file(
 ) -> Response {
     if !valid_segment(version)
         || !matches!(platform, "windows-x86_64" | "linux-x86_64")
-        || !complete_stable_release(state, version, platform).await
+        || !complete_stable_pair(state, version).await
     {
         return not_found();
     }
@@ -534,7 +553,11 @@ async fn immutable_managed_openssh_file(
         return not_found();
     };
     if metadata.len() == 0 || metadata.len() > maximum_size {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid managed OpenSSH asset\n").into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid managed OpenSSH asset\n",
+        )
+            .into_response();
     }
     let stream = ReaderStream::new(BufReader::new(file));
     Response::builder()
@@ -570,7 +593,10 @@ async fn immutable_setup(
     platform: &str,
     file_name: &str,
 ) -> Response {
-    if !valid_segment(version) {
+    if !valid_segment(version)
+        || !matches!(platform, "windows-x86_64" | "linux-x86_64")
+        || !complete_stable_pair(state, version).await
+    {
         return not_found();
     }
     let path = state
@@ -589,14 +615,21 @@ async fn immutable_setup(
         return not_found();
     };
     if metadata.len() == 0 || metadata.len() > 512 * 1024 * 1024 {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "invalid setup artifact\n").into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid setup artifact\n",
+        )
+            .into_response();
     }
     let stream = ReaderStream::new(BufReader::new(file));
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/octet-stream")
         .header(CONTENT_LENGTH, metadata.len().to_string())
-        .header(CONTENT_DISPOSITION, format!("attachment; filename=\"{file_name}\""))
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_name}\""),
+        )
         .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -610,7 +643,10 @@ async fn immutable_file(
     content_type: &'static str,
     immutable: bool,
 ) -> Response {
-    if !valid_segment(version) || !valid_segment(platform) {
+    if !valid_segment(version)
+        || !matches!(platform, "windows-x86_64" | "linux-x86_64")
+        || (immutable && !complete_stable_pair(state, version).await)
+    {
         return not_found();
     }
     let path = state
@@ -660,25 +696,25 @@ async fn latest_version(state: &ArtifactState, channel: &str, platform: &str) ->
     if !valid_segment(channel) || !valid_segment(platform) {
         return None;
     }
-    let pointer = state
-        .root
-        .join("channels")
-        .join(channel)
-        .join(format!("{platform}.version"));
-    let path = existing_file_under_root(&state.root, &pointer).await.ok()?;
-    if fs::metadata(&path).await.ok()?.len() > 128 {
-        return None;
-    }
-    let version = fs::read_to_string(path).await.ok()?;
-    let version = version.trim();
-    if !valid_segment(version) {
-        return None;
+    let version = if channel == "stable" {
+        match stable_active_version(state, platform).await {
+            Some(version) => version,
+            None if stable_active_pointer_exists(state).await => return None,
+            None => channel_pointer_version(state, channel, platform).await?,
+        }
+    } else {
+        channel_pointer_version(state, channel, platform).await?
+    };
+
+    if channel == "stable" {
+        // The shared pointer is only promoted after both native bundles are
+        // installed. Keep the public pair coherent if storage is later damaged.
+        if !complete_stable_pair(state, &version).await {
+            return None;
+        }
     }
 
-    // Do not advertise a release until its complete immutable bundle has been
-    // staged. This keeps the website from exposing a download link while the
-    // manifest, signature, or archive is still being copied into place.
-    let release_root = state.root.join("releases").join(version).join(platform);
+    let release_root = state.root.join("releases").join(&version).join(platform);
     for file_name in ["manifest.json", "manifest.json.sig", "vapor.tar.gz"] {
         let path = release_root.join(file_name);
         let canonical = existing_file_under_root(&state.root, &path).await.ok()?;
@@ -696,10 +732,54 @@ async fn latest_version(state: &ArtifactState, channel: &str, platform: &str) ->
         }
     }
 
-    if channel == "stable" && !complete_stable_release(state, version, platform).await {
+    if channel == "stable" && !complete_stable_release(state, &version, platform).await {
         return None;
     }
 
+    Some(version)
+}
+
+async fn stable_active_pointer_exists(state: &ArtifactState) -> bool {
+    let pointer = state.root.join("channels/stable/active.version");
+    match fs::symlink_metadata(pointer).await {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+async fn stable_active_version(state: &ArtifactState, platform: &str) -> Option<String> {
+    if !matches!(platform, "linux-x86_64" | "windows-x86_64") {
+        return None;
+    }
+    let pointer = state.root.join("channels/stable/active.version");
+    let path = existing_file_under_root(&state.root, &pointer).await.ok()?;
+    if fs::metadata(&path).await.ok()?.len() > 128 {
+        return None;
+    }
+    let version = fs::read_to_string(path).await.ok()?;
+    let version = version.trim();
+    valid_segment(version).then(|| version.to_owned())
+}
+
+async fn channel_pointer_version(
+    state: &ArtifactState,
+    channel: &str,
+    platform: &str,
+) -> Option<String> {
+    let pointer = state
+        .root
+        .join("channels")
+        .join(channel)
+        .join(format!("{platform}.version"));
+    let path = existing_file_under_root(&state.root, &pointer).await.ok()?;
+    if fs::metadata(&path).await.ok()?.len() > 128 {
+        return None;
+    }
+    let version = fs::read_to_string(path).await.ok()?;
+    let version = version.trim();
+    if !valid_segment(version) {
+        return None;
+    }
     Some(version.to_string())
 }
 
@@ -726,9 +806,166 @@ fn valid_segment(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{managed_openssh_assets_valid, stable_version_key, ArtifactState};
+    use super::{
+        immutable_artifact, immutable_file, immutable_managed_openssh_file, immutable_setup,
+        latest_version, managed_openssh_assets_valid, stable_active_version, stable_version_key,
+        version_history, ArtifactState, FsPath, PUBLIC_RELEASE_ORIGIN,
+    };
+    use axum::{
+        body::to_bytes,
+        extract::{Path, State},
+    };
     use serde_json::json;
     use std::{fs, path::PathBuf};
+
+    const PAIR_TEST_VERSION: &str = "0.5.0-pre-alpha-0.1.6";
+
+    fn test_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vapor-artifact-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn write_complete_release(root: &FsPath, platform: &str) {
+        let setup_name = if platform == "windows-x86_64" {
+            "vapor-setup.exe"
+        } else {
+            "vapor-setup"
+        };
+        let release = root.join("releases").join(PAIR_TEST_VERSION).join(platform);
+        fs::create_dir_all(&release).unwrap();
+        let archive = format!("archive-{platform}");
+        let setup = format!("setup-{platform}");
+        fs::write(release.join("vapor.tar.gz"), archive.as_bytes()).unwrap();
+        fs::write(release.join(setup_name), setup.as_bytes()).unwrap();
+        fs::write(release.join("manifest.json.sig"), "a".repeat(128)).unwrap();
+        let base = format!(
+            "{PUBLIC_RELEASE_ORIGIN}/api/updates/v1/vapor/releases/{PAIR_TEST_VERSION}/{platform}"
+        );
+        let manifest = json!({
+            "schema": 1,
+            "key_id": "test-key",
+            "version": PAIR_TEST_VERSION,
+            "channel": "stable",
+            "platform": platform,
+            "artifact": {
+                "url": format!("{base}/vapor.tar.gz"),
+                "size": archive.len(),
+                "sha256": "a".repeat(64),
+            },
+            "setup": {
+                "url": format!("{base}/{setup_name}"),
+                "size": setup.len(),
+                "sha256": "b".repeat(64),
+            },
+        });
+        fs::write(
+            release.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for name in [
+            "openssh.tar.gz",
+            "openssh-source.tar.gz",
+            "openssh-notices.tar.gz",
+        ] {
+            fs::write(release.join(name), format!("{name}-{platform}")).unwrap();
+        }
+    }
+
+    async fn assert_release_routes_status(state: &ArtifactState, platform: &str, expected: u16) {
+        let version = PAIR_TEST_VERSION.to_owned();
+        let setup_name = if platform == "windows-x86_64" {
+            "vapor-setup.exe"
+        } else {
+            "vapor-setup"
+        };
+        let status = immutable_file(
+            state,
+            &version,
+            platform,
+            "manifest.json",
+            "application/json",
+            true,
+        )
+        .await
+        .status()
+        .as_u16();
+        assert_eq!(status, expected, "{platform} manifest");
+        let status = immutable_file(
+            state,
+            &version,
+            platform,
+            "manifest.json.sig",
+            "text/plain; charset=utf-8",
+            true,
+        )
+        .await
+        .status()
+        .as_u16();
+        assert_eq!(status, expected, "{platform} signature");
+        let status = immutable_artifact(
+            State(state.clone()),
+            Path((version.clone(), platform.to_owned())),
+        )
+        .await
+        .status()
+        .as_u16();
+        assert_eq!(status, expected, "{platform} archive");
+        let status = immutable_setup(state, &version, platform, setup_name)
+            .await
+            .status()
+            .as_u16();
+        assert_eq!(status, expected, "{platform} setup");
+        for (name, maximum) in [
+            ("openssh.tar.gz", 512 * 1024 * 1024),
+            ("openssh-source.tar.gz", 128 * 1024 * 1024),
+            ("openssh-notices.tar.gz", 8 * 1024 * 1024),
+        ] {
+            let status = immutable_managed_openssh_file(state, &version, platform, name, maximum)
+                .await
+                .status()
+                .as_u16();
+            assert_eq!(status, expected, "{platform} {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stable_history_and_immutable_routes_hide_half_published_pairs() {
+        let root = test_root("half-pair-visibility");
+        write_complete_release(&root, "linux-x86_64");
+        let state = ArtifactState::new(root.clone()).await.unwrap();
+
+        let response = version_history(
+            State(state.clone()),
+            Path(("stable".to_owned(), "linux-x86_64".to_owned())),
+        )
+        .await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let history: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(history["versions"], json!([]));
+        assert_release_routes_status(&state, "linux-x86_64", 404).await;
+
+        write_complete_release(&root, "windows-x86_64");
+        for platform in ["linux-x86_64", "windows-x86_64"] {
+            let response = version_history(
+                State(state.clone()),
+                Path(("stable".to_owned(), platform.to_owned())),
+            )
+            .await;
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let history: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(history["versions"], json!([PAIR_TEST_VERSION]));
+            assert_release_routes_status(&state, platform, 200).await;
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn managed_openssh_assets_require_canonical_records_and_matching_files() {
@@ -765,34 +1002,40 @@ mod tests {
             "notices": asset("openssh-notices.tar.gz", b"license notices"),
         });
         let state = ArtifactState::new(root.clone()).await.unwrap();
-        assert!(managed_openssh_assets_valid(
-            &state,
-            &release_root,
-            "0.5.0-pre-alpha-0.1.2",
-            "linux-x86_64",
-            &record,
-        )
-        .await);
+        assert!(
+            managed_openssh_assets_valid(
+                &state,
+                &release_root,
+                "0.5.0-pre-alpha-0.1.2",
+                "linux-x86_64",
+                &record,
+            )
+            .await
+        );
 
         let mut bad_url = record.clone();
         bad_url["artifact"]["url"] = json!("https://example.invalid/openssh.tar.gz");
-        assert!(!managed_openssh_assets_valid(
-            &state,
-            &release_root,
-            "0.5.0-pre-alpha-0.1.2",
-            "linux-x86_64",
-            &bad_url,
-        )
-        .await);
+        assert!(
+            !managed_openssh_assets_valid(
+                &state,
+                &release_root,
+                "0.5.0-pre-alpha-0.1.2",
+                "linux-x86_64",
+                &bad_url,
+            )
+            .await
+        );
         fs::remove_file(release_root.join("openssh-source.tar.gz")).unwrap();
-        assert!(!managed_openssh_assets_valid(
-            &state,
-            &release_root,
-            "0.5.0-pre-alpha-0.1.2",
-            "linux-x86_64",
-            &record,
-        )
-        .await);
+        assert!(
+            !managed_openssh_assets_valid(
+                &state,
+                &release_root,
+                "0.5.0-pre-alpha-0.1.2",
+                "linux-x86_64",
+                &record,
+            )
+            .await
+        );
         fs::remove_dir_all(PathBuf::from(root)).unwrap();
     }
 
@@ -805,8 +1048,14 @@ mod tests {
 
     #[test]
     fn stable_history_orders_inner_semver_numerically() {
-        assert!(stable_version_key("0.5.0-pre-alpha-0.1.10") > stable_version_key("0.5.0-pre-alpha-0.1.9"));
-        assert!(stable_version_key("0.5.0-pre-alpha-0.2.0") > stable_version_key("0.5.0-pre-alpha-0.1.99"));
+        assert!(
+            stable_version_key("0.5.0-pre-alpha-0.1.10")
+                > stable_version_key("0.5.0-pre-alpha-0.1.9")
+        );
+        assert!(
+            stable_version_key("0.5.0-pre-alpha-0.2.0")
+                > stable_version_key("0.5.0-pre-alpha-0.1.99")
+        );
         assert!(stable_version_key("0.5.0") > stable_version_key("0.5.0-pre-alpha-99.99.99"));
     }
 
@@ -815,6 +1064,88 @@ mod tests {
         assert!(stable_version_key("0.6.0-0.1.0").is_none());
         assert!(stable_version_key("0.5.0-alpha.1").is_none());
         assert!(stable_version_key("0.5.0-0.1.0").is_none());
+    }
+
+    #[tokio::test]
+    async fn stable_active_version_is_shared_across_supported_platforms() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-artifact-active-version-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let channel = root.join("channels/stable");
+        fs::create_dir_all(&channel).unwrap();
+        fs::write(channel.join("active.version"), "0.5.0-pre-alpha-0.1.6\n").unwrap();
+        let state = ArtifactState::new(root.clone()).await.unwrap();
+
+        for platform in ["linux-x86_64", "windows-x86_64"] {
+            assert_eq!(
+                stable_active_version(&state, platform).await.as_deref(),
+                Some("0.5.0-pre-alpha-0.1.6")
+            );
+        }
+        assert!(stable_active_version(&state, "macos-aarch64")
+            .await
+            .is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_stable_active_version_is_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-artifact-active-version-invalid-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let channel = root.join("channels/stable");
+        fs::create_dir_all(&channel).unwrap();
+        fs::write(channel.join("active.version"), "../unexpected\n").unwrap();
+        let state = ArtifactState::new(root.clone()).await.unwrap();
+
+        assert!(stable_active_version(&state, "linux-x86_64")
+            .await
+            .is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stable_feed_fails_closed_instead_of_falling_back_to_split_legacy_pointers() {
+        let root = std::env::temp_dir().join(format!(
+            "vapor-artifact-active-version-incomplete-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let channel = root.join("channels/stable");
+        fs::create_dir_all(&channel).unwrap();
+        fs::write(channel.join("active.version"), "0.5.0-pre-alpha-0.1.6\n").unwrap();
+        fs::write(
+            channel.join("linux-x86_64.version"),
+            "0.5.0-pre-alpha-0.1.4\n",
+        )
+        .unwrap();
+        fs::write(
+            channel.join("windows-x86_64.version"),
+            "0.5.0-pre-alpha-0.1.5\n",
+        )
+        .unwrap();
+        let state = ArtifactState::new(root.clone()).await.unwrap();
+
+        assert!(latest_version(&state, "stable", "linux-x86_64")
+            .await
+            .is_none());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

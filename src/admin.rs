@@ -241,6 +241,9 @@ async fn inventory(root: &Path) -> Result<Vec<ReleaseSummary>, std::io::Error> {
             let Some(platform) = file_name.strip_suffix(".version") else {
                 continue;
             };
+            if platform == "active" {
+                continue;
+            }
             if !valid_segment(platform) || !pointer.file_type().await?.is_file() {
                 continue;
             }
@@ -253,7 +256,19 @@ async fn inventory(root: &Path) -> Result<Vec<ReleaseSummary>, std::io::Error> {
                 state: "incomplete",
                 artifact_size: None,
             };
-            let Ok(pointer_path) = existing_file_under_root(root, &pointer.path()).await else {
+            let active_pointer = (channel == "stable"
+                && matches!(platform, "linux-x86_64" | "windows-x86_64"))
+            .then(|| channel_entry.path().join("active.version"));
+            let pointer_source = if let Some(active) = active_pointer {
+                if tokio::fs::symlink_metadata(&active).await.is_ok() {
+                    active
+                } else {
+                    pointer.path()
+                }
+            } else {
+                pointer.path()
+            };
+            let Ok(pointer_path) = existing_file_under_root(root, &pointer_source).await else {
                 summaries.push(summary);
                 continue;
             };
@@ -549,6 +564,36 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].state, "incomplete");
         assert_eq!(items[0].signature, "missing");
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stable_inventory_uses_one_shared_active_version_for_both_platforms() {
+        let root = unique_root();
+        let channel = root.join("channels/stable");
+        tokio::fs::create_dir_all(&channel).await.unwrap();
+        tokio::fs::write(channel.join("active.version"), "0.5.0-pre-alpha-0.1.6\n")
+            .await
+            .unwrap();
+        tokio::fs::write(
+            channel.join("linux-x86_64.version"),
+            "0.5.0-pre-alpha-0.1.4\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            channel.join("windows-x86_64.version"),
+            "0.5.0-pre-alpha-0.1.5\n",
+        )
+        .await
+        .unwrap();
+
+        let items = super::inventory(&root).await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items
+            .iter()
+            .all(|item| item.version == "0.5.0-pre-alpha-0.1.6"));
 
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
